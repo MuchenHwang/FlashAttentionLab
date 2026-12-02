@@ -11,7 +11,8 @@ os.environ.setdefault("TRITON_CACHE_DIR", str(ROOT / ".cache" / "triton"))
 
 import torch
 
-from flashattentionlab.attention import flash_attention
+from flashattentionlab.attention import flash_attention, naive_attention
+from flashattentionlab.benchmark import NVTX_RANGE
 from flashattentionlab.triton_flash_attention import TritonFlashAttention
 
 
@@ -19,7 +20,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--implementation",
-        choices=("flash_attention", "triton"),
+        choices=("naive", "flash_attention", "triton"),
         required=True,
     )
     parser.add_argument("--batch-size", type=int, default=1)
@@ -47,6 +48,8 @@ def main() -> None:
 
     if args.implementation == "flash_attention":
         attention = flash_attention
+    elif args.implementation == "naive":
+        attention = naive_attention
     else:
         attention = TritonFlashAttention(
             block_m=args.block_m,
@@ -60,10 +63,14 @@ def main() -> None:
             attention(q, k, v)
         torch.cuda.synchronize()
 
-        torch.cuda.nvtx.range_push("attention_region")
+        # The synchronize has to happen *inside* the NVTX range: kernel
+        # launches are asynchronous, so without it the GPU-side work would
+        # be timestamped outside the range and Nsight Systems would filter
+        # every kernel out.
+        torch.cuda.nvtx.range_push(NVTX_RANGE)
         output = attention(q, k, v)
-        torch.cuda.nvtx.range_pop()
         torch.cuda.synchronize()
+        torch.cuda.nvtx.range_pop()
 
     if not bool(torch.isfinite(output).all()):
         raise RuntimeError("Attention output contains NaN or Inf")

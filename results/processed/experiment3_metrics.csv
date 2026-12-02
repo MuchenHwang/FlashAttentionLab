@@ -1,0 +1,7 @@
+case,implementation,batch_size,number_of_heads,sequence_length,head_dim,block_m,block_n,num_warps,num_stages,dram__bytes.sum,dram__bytes_op_read.sum,dram__bytes_op_write.sum,dram__throughput.avg.pct_of_peak_sustained_elapsed,launch__registers_per_thread,launch__shared_mem_per_block,lts__t_bytes.sum,lts__t_sector_hit_rate.pct,sm__throughput.avg.pct_of_peak_sustained_elapsed,sm__warps_active.avg.pct_of_peak_sustained_active
+flash_n0512_d64_b1,flash_attention,1,8,512,64,,,,,2276352.0,1646080.0,630272.0,17.74,255.0,50176.0,6248160.0,61.34,61.48,8.41
+flash_n2048_d64_b1,flash_attention,1,8,2048,64,,,,,9956352.0,7729920.0,2226432.0,6.77,255.0,50176.0,85004064.0,87.59,82.08,14.8
+flash_n2048_d128_b1,flash_attention,1,8,2048,128,,,,,18360064.0,18360064.0,0.0,5.95,255.0,66560.0,174065824.0,86.52,76.62,8.33
+flash_n4096_d64_b2,flash_attention,2,8,4096,64,,,,,53523712.0,43246848.0,10276864.0,5.12,255.0,50176.0,667802880.0,92.01,90.92,16.2
+triton_n2048_d64_m64n64w4,triton,1,8,2048,64,64.0,64.0,4.0,2.0,9242112.0,8379392.0,862720.0,6.29,140.0,25600.0,140775808.0,92.4,81.21,22.63
+triton_n4096_d64_m64n64w4,triton,1,8,4096,64,64.0,64.0,4.0,2.0,20612864.0,17069056.0,3543808.0,3.83,140.0,25600.0,553793024.0,95.44,88.73,23.85

@@ -11,6 +11,10 @@ import torch
 
 AttentionCallable = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
+# NVTX range wrapped around every measured attention call so that Nsight
+# Systems can restrict its reports to the attention region.
+NVTX_RANGE = "attention_region"
+
 
 @dataclass(frozen=True)
 class LatencyResult:
@@ -63,7 +67,9 @@ def measure_latency(
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             start.record()
+            torch.cuda.nvtx.range_push(NVTX_RANGE)
             fn(q, k, v)
+            torch.cuda.nvtx.range_pop()
             end.record()
             end.synchronize()
             samples.append(start.elapsed_time(end))

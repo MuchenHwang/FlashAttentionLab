@@ -16,6 +16,28 @@ import yaml
 from flashattentionlab.profiling import parse_ncu_csv, parse_supported_metrics
 
 
+# `ncu --query-metrics` only reports metrics from the hardware counter domains.
+# Launch-domain metrics such as `launch__registers_per_thread` are valid
+# `--metrics` arguments but are never listed there, so they are added
+# explicitly and validated against the GPU separately.
+LAUNCH_METRICS = frozenset(
+    {
+        "launch__registers_per_thread",
+        "launch__registers_per_thread_allocated",
+        "launch__shared_mem_per_block",
+        "launch__shared_mem_per_block_static",
+        "launch__shared_mem_per_block_dynamic",
+        "launch__shared_mem_per_block_driver",
+        "launch__grid_size",
+        "launch__block_size",
+        "launch__thread_count",
+        "launch__waves_per_multiprocessor",
+        "launch__occupancy_limit_registers",
+        "launch__occupancy_limit_shared_mem",
+    }
+)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -62,26 +84,32 @@ def find_ncu(explicit_path: str | None) -> str:
 
 def discover_metrics(ncu_path: str, raw_dir: Path) -> set[str]:
     completed = subprocess.run(
-        [ncu_path, "--query-metrics"],
+        [ncu_path, "--query-metrics", "--query-metrics-mode", "all"],
         check=False,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,
     )
     output = completed.stdout + completed.stderr
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / "available_metrics.txt").write_text(output, encoding="utf-8")
     if completed.returncode != 0 or "==ERROR==" in output:
+        (raw_dir / "available_metrics.txt").write_text(output, encoding="utf-8")
         raise RuntimeError(
             f"ncu --query-metrics failed with code {completed.returncode}: "
             f"{output.strip()}"
         )
     supported = set(parse_supported_metrics(output))
     if not supported:
+        (raw_dir / "available_metrics.txt").write_text(output, encoding="utf-8")
         raise RuntimeError(
             "ncu --query-metrics returned no parsable metrics; "
             f"inspect {raw_dir / 'available_metrics.txt'}"
         )
+    # Only the metric names are kept: the full `--query-metrics-mode all`
+    # listing is several hundred thousand lines wide.
+    (raw_dir / "available_metrics.txt").write_text(
+        "\n".join(sorted(supported)) + "\n", encoding="utf-8"
+    )
     return supported
 
 
@@ -123,11 +151,9 @@ def build_ncu_command(
         "--target-processes",
         "all",
         "--csv",
-        "--page",
-        "raw",
         "--nvtx",
         "--nvtx-include",
-        nvtx_range,
+        f"{nvtx_range}/",
         "--metrics",
         ",".join(metrics),
         *target_command(case),
@@ -224,6 +250,7 @@ def main() -> None:
         return
 
     available = discover_metrics(ncu_path, args.raw_dir)
+    available |= LAUNCH_METRICS
     metrics = [metric for metric in config["metrics"] if metric in available]
     missing = sorted(set(config["metrics"]).difference(metrics))
     if not metrics:

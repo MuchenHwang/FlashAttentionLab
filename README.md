@@ -62,6 +62,11 @@ profiling/summarize_nsys.sh \
   results/processed/nsys_kernels
 ```
 
+> `summarize_nsys.sh` 会调用 `profiling/summarize_nsys.py`。它先用
+> `nvtx_gpu_proj_trace` 把 NVTX 区间投影到 GPU 时间轴，再与 `cuda_gpu_trace`
+> 关联，而不是直接使用 `nsys stats --filter-nvtx`：NVTX 事件使用 CPU 时钟，
+> 而 GPU Activity 使用 GPU 时钟，两者在 WSL2 上无法直接比较时间区间。
+
 ## 实验二：Triton Tile Size 调优
 
 简化版 Triton 实现会在遍历 K/V Block 时，将 Online Softmax 的运行统计量及

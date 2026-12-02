@@ -14,3 +14,4 @@ wheels/
 results/raw/*.nsys-rep
 results/raw/*.sqlite
 results/raw/*.ncu-rep
+results/raw/profiling/
