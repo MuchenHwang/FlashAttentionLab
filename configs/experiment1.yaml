@@ -1,0 +1,13 @@
+experiment: attention_comparison
+seed: 2026
+batch_size: 2
+number_of_heads: 8
+head_dim: 64
+dtype: float16
+sequence_lengths: [512, 1024, 2048, 4096, 8192]
+warmup: 10
+repeats: 50
+correctness:
+  reference_dtype: float32
+  atol: 0.02
+  rtol: 0.02

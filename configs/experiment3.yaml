@@ -1,0 +1,59 @@
+experiment: ncu_profiling
+nvtx_range: attention_region
+metrics:
+  - dram__bytes_read.sum
+  - dram__bytes_write.sum
+  - dram__bytes.sum
+  - dram__throughput.avg.pct_of_peak_sustained_elapsed
+  - lts__t_bytes.sum
+  - lts__t_sector_hit_rate.pct
+  - sm__throughput.avg.pct_of_peak_sustained_elapsed
+  - sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_active
+  - sm__warps_active.avg.pct_of_peak_sustained_active
+  - launch__registers_per_thread
+  - launch__shared_mem_per_block
+cases:
+  - name: flash_n0512_d64_b1
+    implementation: flash_attention
+    batch_size: 1
+    number_of_heads: 8
+    sequence_length: 512
+    head_dim: 64
+  - name: flash_n2048_d64_b1
+    implementation: flash_attention
+    batch_size: 1
+    number_of_heads: 8
+    sequence_length: 2048
+    head_dim: 64
+  - name: flash_n2048_d128_b1
+    implementation: flash_attention
+    batch_size: 1
+    number_of_heads: 8
+    sequence_length: 2048
+    head_dim: 128
+  - name: flash_n4096_d64_b2
+    implementation: flash_attention
+    batch_size: 2
+    number_of_heads: 8
+    sequence_length: 4096
+    head_dim: 64
+  - name: triton_n2048_d64_m64n64w4
+    implementation: triton
+    batch_size: 1
+    number_of_heads: 8
+    sequence_length: 2048
+    head_dim: 64
+    block_m: 64
+    block_n: 64
+    num_warps: 4
+    num_stages: 2
+  - name: triton_n4096_d64_m64n64w4
+    implementation: triton
+    batch_size: 1
+    number_of_heads: 8
+    sequence_length: 4096
+    head_dim: 64
+    block_m: 64
+    block_n: 64
+    num_warps: 4
+    num_stages: 2

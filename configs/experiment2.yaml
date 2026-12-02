@@ -1,0 +1,18 @@
+experiment: triton_tile_sweep
+seed: 2026
+batch_size: 1
+number_of_heads: 8
+head_dim: 64
+dtype: float16
+sequence_length: 2048
+block_m: [16, 32, 64]
+block_n: [32, 64, 128]
+num_warps: [4, 8]
+num_stages: 2
+warmup: 10
+repeats: 50
+include_sdpa_baseline: true
+correctness:
+  reference_dtype: float32
+  atol: 0.02
+  rtol: 0.02

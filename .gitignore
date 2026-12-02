@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Generated benchmark state and profiler reports
+.cache/
+results/raw/*.nsys-rep
+results/raw/*.sqlite
+results/raw/*.ncu-rep
