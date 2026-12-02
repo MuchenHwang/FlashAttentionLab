@@ -166,11 +166,15 @@ def plot_latency_heatmaps(frame: pd.DataFrame, figure_dir: Path) -> None:
             aggfunc="min",
         ).sort_index(ascending=False)
         image = axis.imshow(pivot.to_numpy(), aspect="auto")
-        axis.set_xticks(range(len(pivot.columns)), pivot.columns)
-        axis.set_yticks(range(len(pivot.index)), pivot.index)
+        axis.set_xticks(
+            range(len(pivot.columns)), [int(value) for value in pivot.columns]
+        )
+        axis.set_yticks(
+            range(len(pivot.index)), [int(value) for value in pivot.index]
+        )
         axis.set_xlabel("BLOCK_N")
         axis.set_ylabel("BLOCK_M")
-        axis.set_title(f"num_warps={num_warps}")
+        axis.set_title(f"num_warps={int(num_warps)}")
         for row in range(pivot.shape[0]):
             for column in range(pivot.shape[1]):
                 value = pivot.iat[row, column]
