@@ -1,6 +1,6 @@
 # FlashAttentionLab 实验完整报告
 
-> 本报告汇总 FlashAttentionLab 三个实验的全部实测数据、所有观察到的现象、对现象成因的推测，
+> 本报告汇总 FlashAttentionLab 四个实验的全部实测数据、所有观察到的现象、对现象成因的推测，
 > 以及每一项数据可以支撑 `/home/zhang/projects/111.txt` 预大纲中的哪些论断。
 >
 > 报告日期：2026-12-02　　硬件：NVIDIA GeForce RTX 5070 Laptop GPU (GB206, sm_120, 8 GB)
@@ -11,12 +11,13 @@
 
 ## 0. 一句话结论
 
-三个实验共同验证了预大纲的核心论点：**Attention 的瓶颈不在算术量（两者都是 O(N²d)），而在 HBM 与片上存储之间的数据搬运量**。
-实测数据给出了三条独立的证据链：
+四个实验共同验证了预大纲的核心论点：**Attention 的瓶颈不在算术量（两者都是 O(N²d)），而在 HBM 与片上存储之间的数据搬运量**。
+实测数据给出了四条独立的证据链：
 
 1. 显式物化 Score Matrix 的实现，HBM 流量随 N **按 N² 增长**；Flash Attention 的 HBM 流量随 N **近似线性增长**（DRAM/N 恒定在 4.4–4.9 KB）。
-2. 同一算法（naive），仅靠 `torch.compile` 做算子融合就能拿到大部分加速（N=8192 时 6.4×），但**显存占用完全不变**——融合省的是中间张量的读写，不是容量。
+2. 三级对照（eager → 算子融合 → 分块）量化了 IO 优化的收益：**融合能省掉一次 N² 往返（DRAM 流量 −33%），分块能省掉全部（−98.4%）**。融合不会自动引入分块。
 3. Tile 尺寸扫描显示，最优配置由 **片上资源（寄存器 / Shared Memory）** 决定，而非单纯的 Block 越大越好；这一点直接对应预大纲第一部分"寄存器与 Shared Memory 使用量会影响 Occupancy"。
+4. Online Softmax 的 max 平移**不是为了速度，而是正确性前提**：去掉它以后，同一算法在 score 放大 2 倍时就会溢出成 NaN（§6）。
 
 ---
 
@@ -61,78 +62,126 @@
 
 ---
 
-## 2. 实验一：Attention 实现对比
+## 2. 实验一：Attention 实现的三级对照（eager → 算子融合 → 分块）
 
-### 2.1 数据
+### 2.1 实验设计与三个对照点
 
-配置：B=2, H=8, d=64, fp16，序列长度 512→8192，warmup=10, repeats=50，CUDA Event 计时。
+三个变体**逐步剥离**优化手段，每一步只引入一个变量：
 
-| N | naive (ms) | torch.compile (ms) | flash (SDPA) (ms) | naive/flash | compile/flash | naive 峰值显存 (MiB) | flash 峰值显存 (MiB) | 显存比 |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | 0.126 | 0.076 | 0.059 | 2.14× | 1.30× | 49.0 | 1.03 | 47.5× |
-| 1024 | 0.666 | 0.181 | 0.160 | 4.17× | 1.13× | 98.0 | 2.06 | 47.5× |
-| 2048 | 2.860 | 0.527 | 0.501 | 5.71× | 1.05× | 292.0 | 4.13 | 70.8× |
-| 4096 | 13.879 | 1.837 | 1.787 | 7.76× | 1.03× | 1064.0 | 8.25 | 129.0× |
-| 8192 | 50.140 | 6.743 | 7.798 | 6.43× | 0.86× | 4144.0 | 16.50 | 251.1× |
+| 变体 | 实现 | 做了什么 | 没做什么 |
+|---|---|---|---|
+| `naive` | eager PyTorch | 显式物化 Score Matrix | 没有任何优化 |
+| `fused_naive` | `torch.compile` + 关闭 attention pattern match | **只做算子融合**：scale 与 softmax 融成一个 Triton kernel | **仍然物化 N×N Score Matrix** |
+| `flash_attention` | PyTorch SDPA (Flash backend) | **分块 + Online Softmax** | — |
 
-正确性：全部 `status=ok`，max_abs_error 从 N=512 的 7.05e-4 降到 N=8192 的 2.21e-4（阈值 atol=rtol=0.02）。
+> 🔑 **`fused_naive` 这一档是必需的。**
+> 直接用 `torch.compile(naive_attention)` 是不够的：PyTorch 的 Inductor 有 **attention pattern matching**，
+> 它会认出 `matmul → mul → softmax → matmul` 这个模式并**整体替换成 `scaled_dot_product_attention`**，
+> 于是"编译版"实际跑的是 flash kernel，与 flash 变体是同一个东西。
+> 必须用 `torch._inductor.config.pattern_matcher = False` 关掉它，才能隔离出**纯粹的算子融合**。
 
-### 2.2 现象与推测原因
+> ⚠️ **实现上的两个坑（已修复，详见附录 A）**
+> 1. `torch.compile` 是**惰性**的，且**输入形状变化时会重新编译**。只在第一次调用时关闭 pattern matcher 是不够的——
+>    换个序列长度就会重新编译并悄悄走回 pattern rewrite。因此该设置必须对**所有**编译生效。
+> 2. Inductor 的 FX graph cache **按图哈希索引，不含 config**，所以缓存里若已有 pattern-matched 的产物会被直接复用，
+>    导致这一档"变成 flash"。解决办法是给这一档独立的 `TORCHINDUCTOR_CACHE_DIR`。
+>
+> 在修复之前，本报告曾把 `torch.compile` 的显存误记成 naive 的 4144 MiB，实际是 16.50 MiB——
+> 因为那一档跑的是 flash。**换掉对照点之后这类错误自然消失了。**
 
-**现象 A：naive 的加速比随 N 单调上升（2.14× → 7.76×），显存比更是从 47× 涨到 251×。**
+### 2.2 数据
 
-推测原因：naive 需要物化 `[B,H,N,N]` 的 Score Matrix。N=8192 时单个 score matrix 就是
-`8 × 8192² × 2B = 1.07 GB`，B=2 时 2.15 GB。这部分显存完全由 N² 决定，且必须**写回 HBM 再读回**。
-序列越长，这部分搬运量在总时间中占比越高，Flash 的相对优势就越大。
+配置：B=2, H=8, d=64, fp16，warmup=10, repeats=50，CUDA Event 计时。
 
-**现象 B：`torch.compile` 只比 naive 快 7.4×（N=8192: 50.1→6.7 ms），但显存占用与 naive 完全相同（4144 MiB）。**
+**延迟 (ms)：**
 
-推测原因：这是本报告**最关键的一组对照**。
-`torch.compile` 做的是**算子融合**——把 `matmul → mul → softmax → matmul` 融成一个 Triton kernel，
-从而消除了中间 score tensor 的 **HBM 往返**。但 Score Matrix 本身**仍然需要被完整计算和物化**
-（softmax 需要全局归一化），所以**峰值显存一分没省**。
+| N | naive | fused_naive | flash | naive→融合 | naive→flash |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 0.121 | 0.104 | 0.060 | 1.16× | 2.02× |
+| 1024 | 0.661 | 0.415 | 0.183 | 1.59× | 3.61× |
+| 2048 | 2.800 | 1.928 | 0.575 | 1.45× | 4.87× |
+| 4096 | 12.648 | 7.811 | 1.821 | 1.62× | 6.95× |
+| 8192 | 49.187 | 34.956 | 6.865 | 1.41× | 7.17× |
 
-这精确地对应预大纲第二部分第 110-112 行的论点：
+**峰值显存 (MiB)：**
+
+| N | naive | fused_naive | flash | naive/flash |
+|---:|---:|---:|---:|---:|
+| 512 | 49.0 | 41.0 | 1.03 | 47.5× |
+| 1024 | 98.0 | 66.0 | 2.06 | 47.5× |
+| 2048 | 292.0 | 164.0 | 4.13 | 70.8× |
+| 4096 | 1064.0 | 552.0 | 8.25 | 129.0× |
+| 8192 | 4144.0 | 2096.0 | 16.50 | 251.1× |
+
+正确性：全部 `status=ok`，max_abs_error 从 1e-4 量级（长序列）到 7e-4（N=512），远低于 atol=rtol=0.02。
+复现性：连续两次运行，**显存数值逐行完全一致**，延迟偏差除个别点外 < 5%。
+
+### 2.3 三档实现的 kernel 构成（nsys 实测）
+
+| 变体 | 每次调用生成的 kernel |
+|---|---|
+| `naive` | **4 个**：`cutlass_80_tensorop_f16_s16816gemm`（QK^T）→ `vectorized_elementwise_kernel`（scale）→ `softmax_warp_forward` → `cutlass_80_wmma_tensorop_f16_s1616`（P@V） |
+| `fused_naive` | **3 个**：`cutlass gemm`（QK^T）→ **`triton_red_fused__softmax_mul_view_0`**（Inductor 自己写的融合 kernel）→ `cutlass gemm`（P@V） |
+| `flash_attention` | **1 个**：`pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64,(int)128,(int)128,(int)4,...>>` |
+
+**关键点：融合没有改变算法，也没有引入分块。** 那个融合 kernel 依然要读完整的 N×N scores、写完整的 N×N probabilities。
+分块能力只存在于 flash kernel 内部。
+
+**DRAM 流量（ncu 实测，N=2048, B=2，每次调用）：**
+
+| 实现 | DRAM 流量 | L2 流量 | N² 往返次数 |
+|---|---:|---:|---:|
+| `naive` | **≈785 MB** | ≈1527 MB | 3 次 |
+| `fused_naive` | **≈525 MB** | ≈1300 MB | 2 次 |
+| `flash_attention` | **12.7 MB** | ≈170 MB | **0 次** |
+
+### 2.4 现象与推测原因
+
+**现象 A：算子融合只把延迟改善约 1.4–1.6×，而分块能改善 2.0–7.2×。**
+
+推测原因：融合消掉了 `scale` 这个独立 kernel，省下 **1 次** N² 级别的 HBM 往返（DRAM 流量 785→525 MB，只降 33%）。
+但融合**无法消掉 softmax 之后那次 N² 写回**——因为普通 softmax 需要看到整行才能归一化，
+写出的 N×N probabilities 必须被下一个 matmul 读回。这 2 次往返是**算法决定的，不是 kernel 边界决定的**。
+
+flash 把这 2 次也消掉了：它从不写出完整的 probabilities，
+而是在片上用 Online Softmax 增量维护归一化的结果（DRAM 流量 525→12.7 MB，降 98.4%）。
+
+> 📌 **这正是"算子融合不会自动采取分块"的定量版本**：
+> **融合能省掉一次往返，只有分块才能省掉全部。**
+
+**现象 B：峰值显存的差异比延迟差异更能说明问题。**
+
+naive 与 fused_naive 的显存都随 N² 增长（naive 4144 MiB、fused 2096 MiB @N=8192），
+因为两者都要物化 N×N 张量；fused 比 naive 少一半，是因为融合后 scores 与 probabilities
+不再同时存活。
+
+flash 的显存严格线性于 N（16.50 MiB @N=8192），因为它**从不物化 N×N**。
+**这正是预大纲第二部分 §1 的论点：**
 > "传统实现通常需要将完整或较大的中间 Attention Matrix 写入显存，再从显存读取。"
-> "即使计算量没有改变，也可能因为数据搬运限制整体性能。"
 
-**现象 C：flash 与 torch.compile 的差距随 N 缩小，N=8192 时 compile 反而快 0.86×（即 flash 慢 15%）。**
+**现象 C：延迟的改善随 N 增大而放大（flash 相对 naive 从 2.0× 到 7.2×）。**
 
-推测原因：两个原因叠加。
-1. **算法层面**：flash 的分块 + Online Softmax 让 HBM 流量降到 O(N)，而 compile 只是省掉了部分中间往返，
-   score matrix 仍然要过一次 HBM。在长序列下 flash 仍有优势。
-2. **工程层面**：SDPA 的 flash backend 在这个形状（B=2, H=8, d=64）下可能未命中最优 kernel 路径，
-   或被 tail effect / 尾块处理拖累；同时 `torch.compile` 版本经过了 autotuning（初始化耗时 4.0s vs flash 0.0008s）。
-   N=8192 时 flash 的 p10=7.27/p90=8.73 ms，离散度也明显大于 N=4096 的 1.76/2.41。
+推测原因：naive 与 fused 的额外开销正比于 N²（中间张量的搬运），
+而 flash 的开销正比于 N（只搬运 Q/K/V/O 本身）。序列越长，这个差距越大。
 
-> ⚠️ 这一点在 PPT 上要谨慎表述：**不要说"flash 在所有情况都更快"**。诚实的说法是：
-> 在本机测试的形状与规模下，flash 在 N≤4096 时与编译版持平或略优，N=8192 时略微落后，
-> 但**显存占用低 251 倍**。这本身就是"时间换空间"的典型 trade-off。
+**现象 D：`fused_naive` 在 N=8192 时比 flash 慢 5.1×（34.96 vs 6.87 ms）。**
 
-**现象 D：flash 的延迟增长阶数 ≈ N² 而非 N³。**
+推测原因：同现象 A。这是本实验最直观的结论——
+**算法级 IO 优化（分块 + Online Softmax）的收益远大于 kernel 级优化（算子融合）。**
 
-N 每翻倍时 flash 的延迟比值：2.72, 3.14, 3.57, 4.36（N² 理论值是 4.0）。前几个偏低是因为小 N 时固定开销占比高。
-而 naive 的延迟比值：5.30, 4.30, 4.85, 3.61——明显**高于** N²。
-
-推测原因：naive 除了 N² 的算术量，还额外承担了 N² 大小的 score tensor 的**写入 + 读回**，
-这部分是**纯 IO**，在带宽受限的情况下叠加在计算之上，导致实测阶数介于 N² 与 N³ 之间。
-flash 把这部分消掉了，所以回到干净的 N²。
-
-**现象 E：显存占用的增长阶数差异更悬殊。**
-
-flash 峰值显存：1.03 → 2.06 → 4.13 → 8.25 → 16.50 MiB，**严格线性于 N**（每加一个 head 每 batch 约 2 KB/元素）。
-naive：49 → 98 → 292 → 1064 → 4144 MiB，N² 增长。
-
-### 2.3 对应预大纲的位置
+### 2.5 对应预大纲的位置
 
 | 预大纲位置 | 本实验提供的证据 |
 |---|---|
-| 第一部分 §5「Attention 的性能瓶颈」 | 现象 A/D/E：naive 延迟阶数 > N²、显存 N² 增长 |
-| 第二部分 §1「标准 Attention 的实现方式及其问题」 | 现象 B：融合省时间不省显存 → 中间矩阵确实要写 HBM 再读 |
+| 第一部分 §5「Attention 的性能瓶颈」 | 现象 A/B/C：naive 延迟阶数 > N²、显存 N² 增长 |
+| 第二部分 §1「标准 Attention 的实现方式及其问题」 | §2.3 的 kernel 构成 + DRAM 流量表：naive 有 3 次 N² 往返，flash 有 0 次 |
 | 第二部分 §2「IO Complexity」 | §3 的 DRAM 流量实测（**最强证据**） |
 | 第五部分 §3 实验 B | 本实验本体 |
 
----
+> **对预大纲实验设计的建议**：这一页 PPT 可以直接做成三档柱状图
+> （naive / 融合 / flash × 延迟 与 × 显存），标题就是
+> **"融合能省掉一次往返，分块才能省掉全部"**。
+> 这比单纯对比 naive 和 flash 多了一层递进，而且每一步都可归因。
 
 ## 3. IO Complexity 的直接实测（支撑第二部分核心页）
 
@@ -375,12 +424,195 @@ void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64,(int)128,(i
 
 ---
 
-## 6. 全部现象汇总与推测原因一览
+## 6. 实验四：Online Softmax 的三种缩放策略对比（支撑第二部分 §4）
+
+这是为验证预大纲第二部分「Online Softmax」那一节专门补做的实验。
+
+### 6.1 三个变体的数学关系
+
+三个变体**只差指数的缩放方式**，最终输出的数学表达式完全相同：
+
+| 变体 | O 的累加 | l 的累加 | 最终输出 |
+|---|---|---|---|
+| `online` | Σ exp(x−m)·v，每块按 α 修正 | Σ exp(x−m)，每块按 α 修正 | O / l |
+| `deferred_unshifted` | Σ exp(x)·v（不平移） | Σ exp(x)（不平移） | O / l |
+| `deferred_scaled` | Σ exp(x)·v（不平移） | Σ exp(x−m)，按 α 修正（照常） | O / (exp(m)·l) |
+
+其中 `m` 是 running max，`α = exp(m_old − m_new)` 是 Online Softmax 里的重缩放因子。
+
+**三者数学上恒等**（因为 exp(x−m) = exp(x)/exp(m)），所以输出差异**纯粹来自浮点舍入与溢出**。
+这让对比非常干净：唯一的变量就是"要不要做 max 平移"。
+
+> ⚠️ **一个容易混淆的数学区分**
+>
+> 有两种"不做每块重缩放"的写法，只有一种是错的：
+>
+> **(A) 在 raw 尺度上累加，最后统一归一化 —— 可行，且本实验已实现**
+> `O_raw = Σ exp(x_j)·v_j` 累加时完全不碰 running max，最后一次性除掉 exp(M)。
+> 由于 `exp(x_j − M) = exp(x_j)·exp(−M)`，这个除法把尺度拉回来，数学上完全正确。
+> `deferred_scaled` 正是这个方案：O 用 exp(x) 累加不加修正，l 照常用 running max 维护，
+> 最终 `output = O_raw / (exp(M)·l_shifted)`。**单遍扫描即可，不需要两遍。**
+>
+> **(B) 让 O 保持在 m 尺度上，但把重缩放推迟到最后 —— 不可行**
+> 只有当 M 从 M_t 增长到 M_{t+1} 时，才需要把**过去每一项**乘上它**各自**的因子
+> `exp(M_t − M_{t+1})`。这些因子因 block 而异，事后无法用一个统一系数补上。
+> 换句话说：**只要 O 的累加尺度随 running max 变化，重缩放就必须在当次发生。**
+>
+> `deferred_unshifted` 是 (A) 的更彻底版本：连 l 也不平移，最终 `O_raw / l_raw`，
+> 此时连 exp(M) 都不需要显式出现。
+>
+> **两种 deferred 变体都是单遍扫描**（kernel 中只有一个 `for key_start` 循环）。
+
+### 6.2 实验设置
+
+B=1, H=8, d=64, fp16, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2。
+**α 是施加在 q 上的倍数**：`q = (base_q.float() * alpha).to(torch.float16)`，
+只缩放 q 而不动 k，因此 score 与 α 成**线性**关系（实测 max(score)：α=1 时 6.075，
+α=2 时 12.149，α=4 时 24.299）。参考实现用**同一份缩放后的 q** 计算，保证对比公平。
+
+### 6.3 数值稳定性结果（max_abs_error vs FP32 参考）
+
+**N=2048：**
+
+| α | online | deferred_unshifted | deferred_scaled |
+|---:|---:|---:|---:|
+| 1.0 | **1.05e-04** | 1.56e-04 | 1.56e-04 |
+| 1.5 | **3.94e-04** | 8.38e-04 | 8.38e-04 |
+| 2.0 | **8.81e-04** | **inf** | **inf** |
+| 2.5 | **9.71e-04** | **nan** | **nan** |
+| 3.0 | **9.87e-04** | nan | nan |
+| 3.5 | 1.72e-03 | nan | nan |
+| 4.0 | 1.04e-03 | nan | nan |
+| 5.0 | 1.96e-03 | nan | nan |
+| 6.0 | 1.90e-03 | nan | nan |
+| 8.0 | 1.92e-03 | nan | nan |
+
+**N=4096** 阈值相同（α≤1.5 正常，α=2.0 起 inf）；**N=512** 阈值略宽（α≤2.0 正常，α=2.5 起 inf）。
+
+**失效边界：**
+
+| N | online | deferred_unshifted | deferred_scaled |
+|---:|---|---|---|
+| 512 | α=8 仍正常 | α=2.5 失效 | α=2.5 失效 |
+| 2048 | α=8 仍正常 | α=2.0 失效 | α=2.0 失效 |
+| 4096 | α=8 仍正常 | α=2.0 失效 | α=2.0 失效 |
+
+### 6.4 现象与推测原因
+
+**现象 A：在不溢出的区间内，online 版的误差始终比 deferred 版更小（α=1 时 1.05e-4 vs 1.56e-4，α=1.5 时 3.94e-4 vs 8.38e-4）。**
+
+**这一条是次要效应，先说清楚误差的主要来源。** 用 PyTorch 复现同一条计算路径做对照
+（fp64 参考，唯一的区别是概率是否经过 fp16 转换）：
+
+| 概率是否转 fp16 | max_abs_error |
+|---|---:|
+| 是（kernel 的做法） | 1.39e-04 |
+| 否（fp32 参与 dot） | 4.52e-07 |
+
+**fp16 转换带来约 300× 的误差放大**，而这在 online 和 deferred 两种模式下**同样存在**。
+online 与 deferred 之间 1.05e-4 vs 1.56e-4 的差距（约 1.5×）相对之下是**二阶效应**：
+用 PyTorch 模拟同样的两条路径，差距反而消失（1.39e-4 vs 1.33e-4，deferred 略好）。
+
+> **诚实结论**：观测到的 online 略优**机制尚未完全确定**，不宜给出确定性解释。
+> 可以确定的是：(1) 误差的主导因素是概率的 fp16 转换；
+> (2) max 平移带来的 1.5× 差距远小于 fp16 转换带来的 300×。
+> 因此**在精度这件事上，平移的价值不在于"更准"，而在于"不会坏掉"**（见现象 B）。
+
+**现象 B：online 版在 α=8 时依然完全正常，而 deferred 版在 α=2 就已输出 inf/nan。**
+
+**根本原因是概率要转成 fp16 才能喂给 tensor core。**
+kernel 里 `tl.dot(probabilities.to(tl.float16), v)`，而 fp16 的上限是 65504 = 2¹⁶。
+
+溢出条件（d=64 时 `SCALE·log₂e = 0.1803`）：
+
+```
+p = exp2(q·k · 0.1803)
+p > 65504  ⟺  q·k · 0.1803 > 16  ⟺  q·k > 88.7
+```
+
+**这个阈值可以用实验数据精确验证：**
+
+| N | max\|q·k\| @α=1 | 预测断裂 α = 88.7 / max\|q·k\| | 实测断裂 α |
+|---:|---:|---:|---:|
+| 512 | 43.82 | 2.02 | **2.5**（α=2.0 仍正常） |
+| 2048 | 46.69 | 1.90 | **2.0**（α=1.5 仍正常） |
+| 4096 | 51.34 | 1.73 | **2.0**（α=1.5 仍正常） |
+
+预测与实测完全吻合（N=512 预测 2.02，所以 α=2.0 恰好还在线内，实测确实没坏）。
+
+**为什么 online 版免疫？** 因为 `p = exp2(x − m) ≤ 1` **恒成立**，
+概率永远落在 fp16 的安全区间内，转换不会溢出。
+指数的下溢（x−m < −126）也是无害的——那些项本来就该被忽略。
+
+**为什么 deferred 版必然在很小的 α 就坏？** 因为 `p = exp2(x)` 无上界。
+而且注意：**真正的瓶颈不是 fp32 的指数本身**——fp32 的 exp2 要到 `q·k > 710` 才溢出
+（对应 α ≈ 14–16）。是 **fp16 转换**把阈值拉低了 8 倍。
+
+> 📌 **这是本实验最有价值的发现，也给 max 平移提供了一个比"避免溢出"更深的理由**：
+> **max 平移保证概率落在 [0,1]，从而保证它转 fp16 时不会溢出。**
+> 在 FP16 attention kernel 里，平移不只是数值技巧，它是**数据类型转换的前提条件**。
+>
+> 这也顺带解释了预大纲第二部分 §4 里"为什么要维护 running max"这个问题的一个新答案：
+> 不只是为了归一化，还为了让下游的 fp16 tensor core 路径可用。
+
+**现象 C：deferred_scaled 和 deferred_unshifted 的误差完全相同（逐位一致）。**
+
+推测原因：二者的数学输出相同（都是 O_raw/l_raw），只是 l 的累加路径不同
+（一个用 running max 修正，一个直接累加），而**最终都被同一个 exp(m) 归一化掉了**。
+这也从实验侧验证了 §6.1 的数学恒等式。
+
+> 附带说明：`deferred_scaled` 需要同时算 `exp2(x)` 和 `exp2(x−m)` 两次指数，
+> 成本比 `deferred_unshifted` 高（后者只需一次）。实测两者延迟在噪声内，
+> 说明多一次 BLOCK_M×BLOCK_N 的 exp2 相对整体开销很小。
+
+**现象 D：延迟上三者没有显著差异（差距在 ±10% 噪声内，deferred 并不更快）。**
+
+推测原因（与我先前的预期相反）：
+原本以为省掉 correction 乘法（BLOCK_M×BLOCK_D = 4096 个 fp32 乘/块）能带来可观加速，
+但实测没有。原因很可能是：
+1. correction 的乘法与 `tl.dot` 可以在流水线中**部分重叠**——乘法是独立的 SIMD 运算，
+   调度器可以把它塞进 tensor core 操作的间隙；
+2. `tl.dot` 本身占绝对主导（BLOCK_M×BLOCK_N×BLOCK_D 的 MAC），额外的 4096 个乘除以它为分母太小；
+3. N=512 时整个 kernel 才 0.05 ms，launch 开销和计时噪声掩盖了差异。
+
+> **诚实的结论**：在这个规模下，Online Softmax 的重缩放**不是性能瓶颈**。
+> 它的价值在于**数值安全性**，而不是速度。
+
+### 6.5 对应预大纲的位置
+
+| 预大纲位置 | 本实验提供的证据 |
+|---|---|
+| 第二部分 §4「Online Softmax 如何不保存完整 Score Matrix」 | 三个变体实现同一算法，输出数学恒等 |
+| 第二部分 §4「普通 Softmax 需要完整最大值和指数和」 | deferred 版证明：**不维护 running max 就无法分块**——概率转 fp16 时会溢出 |
+| 第二部分 §4 数值推导 | α=2 时 deferred 输出 inf/nan，online 正常——**max 平移不是可选优化，是正确性前提** |
+| 第二部分 §4 的延伸（可加一句） | 真正的约束不是 fp32 指数，而是**概率要转 fp16 才能用 tensor core**；max 平移保证 p≤1，从而保证转换安全 |
+
+### 6.6 PPT 建议
+
+这一节可以做成**一页**，图是"误差 vs α"的半对数曲线，标出 deferred 的失效竖线：
+
+> **"同样的分块算法，只因为把 exp(x) 换成 exp(x−m)，在 score 放大 2 倍时前者就溢出成 NaN，
+> 后者依然精确到 1e-3。"**
+>
+> **"而且真正的门槛不是浮点溢出，是数据类型：概率必须转成 fp16 才能喂给 tensor core
+> （上限 65504）。max 平移保证 p ≤ 1，所以转换永远安全。"**
+
+第二句是这个实验独有的贡献——它把"为什么要维护 running max"从
+"归一化的需要"扩展到"**数据类型转换的前提**"。
+
+这一页可以同时支撑预大纲第 142-146 行的强调点：
+> "FlashAttention 优化的是 IO，而不是消除 Attention 的二次计算复杂度。"
+> → 补充：**它同时也是一个数值稳定性设计，而不是纯粹的 IO 技巧。**
+
+---
+
+## 7. 全部现象汇总与推测原因一览
 
 | # | 现象 | 推测原因 | 可信度 |
 |---|---|---|---|
 | 1 | naive 延迟阶数 > N²，显存 N² 增长 | score matrix 物化，写回+读回叠加在计算之上 | 高（直接测量） |
-| 2 | torch.compile 快 7.4× 但显存不变 | 融合消除中间张量往返，但不消除中间张量本身 | 高（直接测量） |
+| 2 | 算子融合只改善 1.4–1.6×，分块改善 2.0–7.2× | 融合省掉 1 次 N² 往返（DRAM −33%），分块省掉全部（−98.4%）；softmax 后的 N² 写回由算法决定，融合无法消除 | 高（nsys + ncu 实测） |
+| 2b | 算子融合不引入分块 | Inductor 的 pattern matching 会把 naive 整体替换成 flash，必须关闭才能隔离出纯融合 | 高（nsys 实测 kernel 构成） |
 | 3 | flash DRAM/N 恒定 ~4.5 KB，naive 线性增 | flash 分块复用，naive 无复用 | 高（直接测量） |
 | 4 | flash L2 流量 ≫ DRAM 流量（8.5×） | L2 吸收了 K/V 的重复读取 | 高（直接测量 + 理论模型吻合） |
 | 5 | flash 延迟 N=8192 时反而慢于 compile 15% | 形状未命中最优 kernel 路径 + tail effect；且显存低 251× | 中（未做 kernel 级对比） |
@@ -391,12 +623,17 @@ void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64,(int)128,(i
 | 10 | triton occupancy (22.6%) > flash (14.8%) | triton 用 140 regs/25600B smem，flash 用 255 regs/50176B | 高（NCU 直接测量） |
 | 11 | 官方 flash backend 也用 num_warps=4 | 与现象 6 同源，NVIDIA 的调优结论一致 | 高（nsys kernel traits 直接读出） |
 | 12 | 简化 Triton 仍比 SDPA 慢 5% | 缺 Sliced-Q / 双缓冲 / TMA / 流水重叠 | 中（未逐项验证） |
+| 13 | 去掉 max 平移后，α=2 即输出 inf/nan，online 版 α=8 仍正常 | 概率转 fp16 时溢出（fp16 上限 65504）；阈值 q·k>88.7，预测断裂 α 与实测完全吻合 | 高（预测-实测吻合） |
+| 14 | 概率的 fp16 转换使误差放大约 300× | online 与 deferred 同样受影响，是误差的主要来源 | 高（fp64 对照实验） |
+| 15 | 不溢出时 online 误差比 deferred 小约 1.5× | 机制未完全确定（PyTorch 模拟下差距消失），属二阶效应 | 低（仅观测，机制存疑） |
+| 16 | deferred_scaled 与 deferred_unshifted 误差逐位相同 | 二者数学输出恒等（都被 exp(m) 归一化） | 高（直接测量） |
+| 17 | 三变体延迟无显著差异 | correction 乘法可与 tensor core 操作重叠，开销相对 tl.dot 太小 | 中（受 ±10% 噪声限制） |
 
 ---
 
-## 7. 建议的 PPT 改动（对照 111.txt）
+## 8. 建议的 PPT 改动（对照 111.txt）
 
-### 7.1 第五部分 §3 的实验部分，建议改为三个实验
+### 8.1 第五部分 §3 的实验部分，建议改为三个实验
 
 预大纲现在只列了实验 A（算子融合对比）和实验 B（Attention 实现对比），实验 C 标为可选。
 **建议按现在的实际数据重组为：**
@@ -411,30 +648,60 @@ void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64,(int)128,(i
   - 对应预大纲的"实验 C"，现在建议从可选升为必做
 - **实验 C（可选）**：Occupancy 的资源约束分析 → 用 §5.2 现象 A/D
   - 寄存器 255 → occupancy 上限 16.7% 的闭环推导
+- **实验 D（新增，放在第二部分而非第五部分）**：**Online Softmax 的三种缩放策略** → 用 §6 的数据
+  - 见 §8.2 的说明，这一页**应该放在预大纲第二部分 §4（Online Softmax）**，而不是第五部分的实验节
+  - 它把 Online Softmax 从"要背的公式"变成"亲手验证过的正确性前提"
 
-### 7.2 可以加强的表述
+### 8.2 关于实验四的归属：建议放进第二部分 §4
+
+预大纲第二部分 §4 是「Online Softmax：如何不保存完整的 Score Matrix？」，
+并且第 467 行特别强调：
+
+> "成员 2 的 Online Softmax 是全场最需要数学推导的部分。建议至少用一页展示更新公式，不要只讲概念。"
+
+**建议这一页（实验四）紧跟在 §4 的公式推导之后**，用来说明"为什么必须维护 running max"：
+
+> **同样的分块算法，只因为把 exp(x) 换成 exp(x−m)，在 score 放大 2 倍时前者就溢出成 NaN，
+> 后者依然精确到 1e-3 量级。max 平移不是为了速度，是为了让指数落回 [0,1]。**
+
+这样第三部分（FA-2 并行优化）和第四部分（FA-3 异步）就有了更扎实的前提：
+连"指数落在 [0,1]"这种正确性要求都没满足的 kernel，再怎么优化并行度也没有意义。
+
+### 8.3 可以加强的表述
 
 | 预大纲原文 | 建议改为 |
 |---|---|
 | 第二部分 §2「展示原论文的渐近 IO 复杂度结果」 | 加上**本机实测的 DRAM 流量曲线**支撑（§3.1），从"引用论文"升级为"自行验证" |
+| 第二部分 §4「Online Softmax 如何逐块维护统计量」 | 加上实验四：**同一算法去掉 max 平移后 α=2 即溢出**（§6.3），证明 running max 不是可选项 |
 | 第一部分 §4「寄存器和 Shared Memory 使用量会影响 Occupancy」 | 加上具体数字：flash 255 regs → occupancy 8–16%；triton 140 regs → 22–24% |
 | 第三部分 §3「Sliced-K 需要跨 Warp 归约」 | 加上 num_warps=8 劣化 1.0–1.9× 的实测 |
 | 第五部分 §1「瓶颈迁移」 | 说明本机无 tensor core 计数器，改用 sm__throughput (77–91%) vs dram__throughput (4–18%) 对比来论证 |
 
-### 7.3 必须避免的表述（风险点）
+### 8.3 必须避免的表述（风险点）
 
 1. **不要说本机验证了 FA-3/FA-4 的硬件特性**——本机无 TMA/WGMMA/FP8/Cluster 完整支持。
    预大纲第 470 行已经写了这个注意事项，PPT 上要保持一致。
 2. **不要把 RTX 5070 的 Occupancy 数值与 A100 论文数据横向比较**——SM 资源规格不同。
-3. **不要说 "FlashAttention 总是更快"**——N=8192 时它比 torch.compile 慢 15%。
-   正确表述："FlashAttention 用 251× 更少的显存换取了几乎相同的时间"。
-4. **不要把 §3.3 的 IO 复杂度结论说成"O(Nd)"**——实测支持的是"斜率从 N² 降到近 N¹"，
+3. **不要说 "torch.compile 能优化 attention"**——实测它走的是 attention pattern matching，
+   直接把 naive 换成了 flash kernel（§2.1）。要说"编译器也认为 naive 的 IO 模式不可接受"。
+4. **不要说"算子融合 ≈ FlashAttention"**——融合只省掉 1 次 N² 往返（DRAM −33%），
+   分块省掉全部（−98.4%）。N=8192 时融合版比 flash 慢 5.1×（§2.4 现象 D）。
+5. **不要把 §3.3 的 IO 复杂度结论说成"O(Nd)"**——实测支持的是"斜率从 N² 降到近 N¹"，
    具体常数受 L2 容量与 tile 策略影响。
-5. **DRAM 带宽利用率低不等于"没优化好"**——要先解释 L2 命中率，再下结论（见 §5.2 现象 A）。
+6. **DRAM 带宽利用率低不等于"没优化好"**——要先解释 L2 命中率，再下结论（见 §5.2 现象 A）。
+6. **不要说"去掉 max 平移能让 Online Softmax 更快"**——实测三变体延迟无显著差异（§6.4 现象 D）。
+   正确表述："重缩放的代价在本规模下测不出来，它的价值是数值安全性。"
+7. **不要说"deferred 版本就是数学上等价的替代实现"**——它在 score 放大 2 倍时就会溢出（§6.3），
+   只是在本实验默认的 randn 数据上碰巧没触发。
+8. **不要把 §6.1 的数学区分讲错**——"在 raw 尺度累加、最后统一除 exp(M)"是**可行**的，
+   本实验的 `deferred_scaled` 就是这个方案（单遍扫描）；
+   不可行的只是"让 O 保持在 m 尺度上却把重缩放推迟到最后"。
+   另外不要把 α 说成"改数据分布"：α 是**缩放 q**，让 score 线性放大，
+   用来把指数推到 fp16/fp32 的边界之外。
 
 ---
 
-## 8. 复现命令
+## 9. 复现命令
 
 ```bash
 cd ~/projects/FlashAttentionLab
@@ -455,6 +722,12 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python benchmarks/benchmark_tiles.py \
 CUDA_VISIBLE_DEVICES=0 .venv/bin/python benchmarks/benchmark_profiling.py \
   --config configs/experiment3.yaml
 
+# 实验四：Online Softmax 三种缩放策略 + 幅值扫描
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python benchmarks/benchmark_softmax_variants.py \
+  --output results/raw/experiment4_softmax_variants.csv \
+  --sequence-lengths 512,2048,4096 \
+  --alphas 1,1.5,2,2.5,3,3.5,4,5,6,8
+
 # NSYS 采集 + 汇总
 CUDA_VISIBLE_DEVICES=0 profiling/run_nsys.sh results/raw/nsys_attention \
   .venv/bin/python benchmarks/benchmark_comparison.py \
@@ -471,10 +744,12 @@ PYTHON=.venv/bin/python profiling/summarize_nsys.sh \
 | `results/raw/experiment2_tiles.csv` | 实验二原始数据（19 行，含 SDPA 基线） |
 | `results/processed/experiment3_metrics.csv` | 实验三整理后宽表（6 行 × 20 列） |
 | `results/raw/profiling/*.csv` | 实验三每个 case 的 NCU 原始 CSV |
+| `results/raw/experiment4_softmax_variants.csv` | 实验四原始数据（90 行 = 3 N × 10 α × 3 变体） |
 | `results/processed/nsys_kernels_cuda_gpu_kern_sum.csv` | NVTX 区间内的 kernel 汇总 |
 | `results/figures/experiment1_*.png` | 延迟与显存对比图 |
 | `results/figures/experiment2_*.png` | Tile 调优热力图与资源图 |
 | `results/figures/experiment3_*.png` | DRAM 流量图、Occupancy 图 |
+| `results/figures/softmax_variants_*.png` | 实验四：延迟 vs α、误差 vs α（含溢出边界） |
 
 ---
 
@@ -493,6 +768,9 @@ PYTHON=.venv/bin/python profiling/summarize_nsys.sh \
 | `profiling/summarize_nsys.sh` | `nsys stats --filter-nvtx` 依赖 CPU/GPU 时钟对齐，WSL2 上永远为空 | 改用 `nvtx_gpu_proj_trace` 投影 + `cuda_gpu_trace` 关联（见 `profiling/summarize_nsys.py`） |
 | `profiling/summarize_nsys.sh` | 旧的 sqlite 存在时 `nsys stats` 拒绝更新 | 加 `--force-export=true` |
 | `configs/experiment3.yaml` | `dram__bytes_read.sum` 在当前驱动上叫 `dram__bytes_op_read.sum` | 改名，并加注释说明 GB206 无 tensor core 指标 |
+| `src/flashattentionlab/attention.py` | `torch.compile` 会走 Inductor 的 attention pattern matching，把 naive 整个换成 flash → 对照点失效，且曾导致误读显存数据 | 新增 `make_fused_naive_attention()`，关闭 `pattern_matcher` 隔离出纯融合 |
+| `src/flashattentionlab/attention.py` | `torch.compile` 惰性且**换形状会重新编译**，只在首次调用时关闭 pattern matcher 会让后续重编译悄悄走回 pattern rewrite | 该设置对进程内所有编译生效 |
+| `src/flashattentionlab/attention.py` | Inductor 的 FX graph cache 按图哈希索引、**不含 config**，缓存中的 pattern-matched 产物会被直接复用 | 给该变体独立的 `TORCHINDUCTOR_CACHE_DIR` |
 
 ## 附录 B：WSL2 上的 Profiler 行为备忘
 

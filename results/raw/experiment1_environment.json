@@ -40,7 +40,7 @@ environment:
     available: true
     returncode: 0
     version: 0, NVIDIA GeForce RTX 5070 Laptop GPU, GPU-414a4cbc-7494-e641-2a7d-84be0cf98d9f,
-      582.05, 1581 MiB, 8151 MiB, 12.0
+      582.05, 1364 MiB, 8151 MiB, 12.0
     error: null
   nsys:
     available: true
