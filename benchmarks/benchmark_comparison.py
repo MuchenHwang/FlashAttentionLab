@@ -19,7 +19,7 @@ import yaml
 
 from flashattentionlab.attention import (
     flash_attention,
-    make_compiled_attention,
+    make_fused_naive_attention,
     naive_attention,
     reference_attention,
 )
@@ -32,7 +32,7 @@ from flashattentionlab.benchmark import (
 from flashattentionlab.environment import collect_environment
 
 
-VARIANT_NAMES = ("naive", "torch_compile", "flash_attention")
+VARIANT_NAMES = ("naive", "fused_naive", "flash_attention")
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,10 +84,9 @@ def parse_csv_option(value: str | None) -> list[str] | None:
 
 
 def build_variants() -> dict[str, Any]:
-    compiled = make_compiled_attention()
     return {
         "naive": naive_attention,
-        "torch_compile": compiled,
+        "fused_naive": make_fused_naive_attention(),
         "flash_attention": flash_attention,
     }
 

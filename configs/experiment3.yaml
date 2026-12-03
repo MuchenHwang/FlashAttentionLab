@@ -1,8 +1,12 @@
 experiment: ncu_profiling
 nvtx_range: attention_region
 metrics:
-  - dram__bytes_read.sum
-  - dram__bytes_write.sum
+  # NOTE: on Blackwell consumer parts (GB206 / RTX 50-series) NVIDIA does not
+  # expose `sm__pipe_tensor_op_hmma_cycles_active`, so the tensor-core
+  # utilisation plot is skipped there. The read/write counters are named
+  # `dram__bytes_op_read` / `dram__bytes_op_write` on current drivers.
+  - dram__bytes_op_read.sum
+  - dram__bytes_op_write.sum
   - dram__bytes.sum
   - dram__throughput.avg.pct_of_peak_sustained_elapsed
   - lts__t_bytes.sum

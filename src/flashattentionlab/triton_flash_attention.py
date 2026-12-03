@@ -10,6 +10,34 @@ import triton
 import triton.language as tl
 
 
+# How the Online Softmax accumulator is scaled. These are compile-time
+# variants of the same kernel:
+#
+# MODE_ONLINE
+#     Shift by the running maximum and rescale the accumulator whenever that
+#     maximum grows. Bounded exponentials, always numerically safe.
+# MODE_DEFERRED_UNSHIFTED
+#     No shift at all: O and l both accumulate exp(x) and the result is
+#     O / l. Mathematically identical to MODE_ONLINE, but exp(x) is unbounded.
+# MODE_DEFERRED_SCALED
+#     O accumulates exp(x) while l keeps the online correction; the final
+#     division by exp(m) restores the scale.
+MODE_ONLINE = 0
+MODE_DEFERRED_UNSHIFTED = 1
+MODE_DEFERRED_SCALED = 2
+
+# Triton kernels may only read globals that are wrapped in `tl.constexpr`.
+_TL_MODE_ONLINE = tl.constexpr(MODE_ONLINE)
+_TL_MODE_DEFERRED_UNSHIFTED = tl.constexpr(MODE_DEFERRED_UNSHIFTED)
+_TL_MODE_DEFERRED_SCALED = tl.constexpr(MODE_DEFERRED_SCALED)
+
+SOFTMAX_MODES = {
+    "online": MODE_ONLINE,
+    "deferred_unshifted": MODE_DEFERRED_UNSHIFTED,
+    "deferred_scaled": MODE_DEFERRED_SCALED,
+}
+
+
 @triton.jit
 def _flash_attention_forward_kernel(
     q_ptr,
@@ -34,6 +62,7 @@ def _flash_attention_forward_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    MODE: tl.constexpr,
 ):
     query_block = tl.program_id(0)
     batch_head = tl.program_id(1)
@@ -75,11 +104,6 @@ def _flash_attention_forward_kernel(
 
         scores = tl.dot(q, k) * (SCALE * log2_e)
         scores = tl.where(key_offsets[None, :] < N, scores, -float("inf"))
-        block_max = tl.maximum(row_max, tl.max(scores, axis=1))
-
-        probabilities = tl.exp2(scores - block_max[:, None])
-        correction = tl.exp2(row_max - block_max)
-        row_sum = row_sum * correction + tl.sum(probabilities, axis=1)
 
         v_ptrs = (
             v_ptr
@@ -92,13 +116,41 @@ def _flash_attention_forward_kernel(
             mask=(key_offsets[:, None] < N) & (offsets_d[None, :] < D),
             other=0.0,
         )
-        accumulator = (
-            accumulator * correction[:, None]
-            + tl.dot(probabilities.to(tl.float16), v)
-        )
-        row_max = block_max
 
-    output = accumulator / row_sum[:, None]
+        if MODE == _TL_MODE_ONLINE:
+            # Standard Online Softmax: shift by the running maximum and
+            # rescale the accumulator whenever that maximum grows.
+            block_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            probabilities = tl.exp2(scores - block_max[:, None])
+            correction = tl.exp2(row_max - block_max)
+            row_sum = row_sum * correction + tl.sum(probabilities, axis=1)
+            accumulator = (
+                accumulator * correction[:, None]
+                + tl.dot(probabilities.to(tl.float16), v)
+            )
+            row_max = block_max
+        elif MODE == _TL_MODE_DEFERRED_UNSHIFTED:
+            # No shift at all: O and l both accumulate exp(x). The result is
+            # mathematically identical to the online variant, but the
+            # exponentials are no longer bounded by one.
+            probabilities = tl.exp2(scores)
+            row_sum = row_sum + tl.sum(probabilities, axis=1)
+            accumulator = accumulator + tl.dot(probabilities.to(tl.float16), v)
+        else:
+            # O accumulates exp(x) without a shift while l keeps the online
+            # correction; the final division by exp(m) restores the scale.
+            block_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            probabilities = tl.exp2(scores - block_max[:, None])
+            correction = tl.exp2(row_max - block_max)
+            row_sum = row_sum * correction + tl.sum(probabilities, axis=1)
+            raw = tl.exp2(scores)
+            accumulator = accumulator + tl.dot(raw.to(tl.float16), v)
+            row_max = block_max
+
+    if MODE == _TL_MODE_DEFERRED_SCALED:
+        output = accumulator / (tl.exp2(row_max) * row_sum)[:, None]
+    else:
+        output = accumulator / row_sum[:, None]
     output_ptrs = (
         output_ptr
         + batch_head * stride_o_bh
@@ -135,6 +187,7 @@ class TritonFlashAttention:
         block_n: int = 64,
         num_warps: int = 4,
         num_stages: int = 2,
+        mode: str = "online",
     ) -> None:
         for name, value in (("block_m", block_m), ("block_n", block_n)):
             if value < 16 or value & (value - 1):
@@ -143,11 +196,16 @@ class TritonFlashAttention:
             raise ValueError("num_warps must be one of 1, 2, 4, 8, or 16")
         if num_stages < 1:
             raise ValueError("num_stages must be at least 1")
+        if mode not in SOFTMAX_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(SOFTMAX_MODES)}, got {mode!r}"
+            )
 
         self.block_m = block_m
         self.block_n = block_n
         self.num_warps = num_warps
         self.num_stages = num_stages
+        self.mode = mode
         self._compiled: dict[tuple[Any, ...], Any] = {}
         self._last_key: tuple[Any, ...] | None = None
 
@@ -187,6 +245,7 @@ class TritonFlashAttention:
             self.block_n,
             self.num_warps,
             self.num_stages,
+            self.mode,
         )
 
         if key not in self._compiled:
@@ -213,6 +272,7 @@ class TritonFlashAttention:
                 BLOCK_M=self.block_m,
                 BLOCK_N=self.block_n,
                 BLOCK_D=block_d,
+                MODE=SOFTMAX_MODES[self.mode],
                 grid=grid,
                 num_warps=self.num_warps,
                 num_stages=self.num_stages,
@@ -242,6 +302,7 @@ class TritonFlashAttention:
             BLOCK_M=self.block_m,
             BLOCK_N=self.block_n,
             BLOCK_D=block_d,
+            MODE=SOFTMAX_MODES[self.mode],
             num_warps=self.num_warps,
             num_stages=self.num_stages,
         )

@@ -11,10 +11,9 @@ output_base=$2
 nvtx_range=${3:-attention_region}
 mkdir -p "$(dirname "$output_base")"
 
-nsys stats \
-  --filter-nvtx "$nvtx_range" \
-  --report cuda_gpu_kern_sum \
-  --format csv \
-  --force-overwrite=true \
-  --output "$output_base" \
-  "$input_report"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+exec "${PYTHON:-python3}" "$script_dir/summarize_nsys.py" \
+  "$input_report" \
+  --output "${output_base}_cuda_gpu_kern_sum.csv" \
+  --nvtx-range "$nvtx_range"
