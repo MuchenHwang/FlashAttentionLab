@@ -1,0 +1,54 @@
+config:
+  experiment: attention_comparison
+  seed: 2026
+  batch_size: 2
+  number_of_heads: 8
+  head_dim: 64
+  dtype: float16
+  sequence_lengths:
+  - 512
+  - 1024
+  - 2048
+  - 4096
+  - 8192
+  warmup: 10
+  repeats: 50
+  correctness:
+    reference_dtype: float32
+    atol: 0.02
+    rtol: 0.02
+environment:
+  python_version: 3.14.6
+  platform: linux
+  torch_version: 2.15.0+cu132
+  torch_cuda_version: '13.2'
+  triton_version: 3.9.0
+  cudnn_version: 92600
+  cuda_available: true
+  device_count: 1
+  cuda_devices:
+  - index: 0
+    name: NVIDIA A100-PCIE-40GB
+    compute_capability:
+    - 8
+    - 0
+    total_memory_bytes: 42405855232
+  flash_sdp_enabled: true
+  efficient_sdp_enabled: true
+  math_sdp_enabled: true
+  nvidia_smi:
+    available: true
+    returncode: 0
+    version: 0, NVIDIA A100-PCIE-40GB, GPU-103d4edc-c97c-7f25-e484-4fc9389d69dd, 595.91.07,
+      427 MiB, 40960 MiB, 8.0
+    error: null
+  nsys:
+    available: true
+    returncode: 0
+    version: NVIDIA Nsight Systems version 2023.4.4.54-234433681190v0
+    error: null
+  ncu:
+    available: true
+    returncode: 0
+    version: NVIDIA (R) Nsight Compute Command Line Profiler
+    error: null
